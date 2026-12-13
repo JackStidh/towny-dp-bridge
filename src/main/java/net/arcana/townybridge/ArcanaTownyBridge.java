@@ -1,6 +1,7 @@
 package net.arcana.townybridge;
 
 import com.palmergames.bukkit.towny.TownyAPI;
+import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
 import com.palmergames.bukkit.towny.object.Resident;
 import com.palmergames.bukkit.towny.object.Town;
 import com.palmergames.bukkit.towny.object.TownyPermission;
@@ -10,14 +11,21 @@ import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.World;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Interaction;
 import org.bukkit.entity.Marker;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.Objective;
 import org.bukkit.scoreboard.Score;
 import org.bukkit.scoreboard.Scoreboard;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -38,12 +46,17 @@ import java.util.UUID;
  * Spells from a ring in the off hand (datapack build 49) are the wearer's, exactly like a wand's: the datapack gives
  * their carriers the wearer's jsarcana.pid in jsarcana.sp.pid, so nothing here tells them apart.
  *
+ * Who may use a placed object in a town (since 1.6.0): anyone Towny lets build where it stands, so trusted residents and
+ * allies count, not only the town's own people. The pack compares jsarcana.town numbers, so this writes on the player the
+ * number of the town they may act in: jsarcana.may when they click or punch an object, jsarcana.may.nx for the nexus a
+ * drag would take (the nearest within 16 blocks). 0 means no.
+ *
  * For JCreates' Builder's Wand pack (namespace jc_bwand; since 1.4.0, renamed in 1.5.0), on players, it reads
  * jc_bwand.rev (the selection's revision, absent or 0 for none) and the box jc_bwand.x1 / .z1 / .x2 / .z2, and
  * writes jc_bwand.ok (the rev it last checked) and the tag jc_bwand.deny (some of the box is land that player may
  * not build in). Without the pack none of it exists and nothing happens.
  */
-public final class ArcanaTownyBridge extends JavaPlugin {
+public final class ArcanaTownyBridge extends JavaPlugin implements Listener {
 
     private static final String NOTOWN = "jsarcana.notown";
     private static final String EDGE = "jsarcana.edge";
@@ -53,6 +66,10 @@ public final class ArcanaTownyBridge extends JavaPlugin {
      *  number would lock out an owner who isn't a resident of that town. */
     private static final Set<String> OBJECTS = Set.of("jsarcana.pot", "jsarcana.tb", "jsarcana.jar", "jsarcana.rack", "jsarcana.ball", "jsarcana.hb", "jsarcana.carp", "jsarcana.sp.rune", "jsarcana.nx", "jsarcana.er", "jsarcana.bag",
             "jsarcana.bat", "jsarcana.wa");
+    private static final String MAY = "jsarcana.may";
+    private static final String MAY_NX = "jsarcana.may.nx";
+    /** the pack's own reach: town/click_ok looks this far from the click box, nx/use this far from the player */
+    private static final double CLICK_REACH = 1.2, NEXUS_REACH = 16;
     private static final String WAND_DENY = "jc_bwand.deny";
     /** a Builder's Wand box wider than this (in blocks, along x or z) is a bad score, not a selection: denied unchecked */
     private static final int WAND_MAX_SPAN = 64;
@@ -73,7 +90,59 @@ public final class ArcanaTownyBridge extends JavaPlugin {
         slowEvery = Math.max(1, getConfig().getInt("every.players-and-still-spells", 5));
         objectEvery = Math.max(1, getConfig().getInt("every.objects", 40));
         wandEvery = Math.max(1, getConfig().getInt("every.builders-wand", 10));
+        Bukkit.getPluginManager().registerEvents(this, this);
         Bukkit.getScheduler().runTaskTimer(this, this::run, 1L, 1L);
+    }
+
+    @Override
+    public void onDisable() {
+        // take back what was handed out to anyone online (the pack's load function clears the rest)
+        Scoreboard sb = Bukkit.getScoreboardManager().getMainScoreboard();
+        for (String name : new String[] {MAY, MAY_NX}) {
+            Objective o = sb.getObjective(name);
+            if (o != null) for (Player p : Bukkit.getOnlinePlayers()) o.getScoreFor(p).setScore(0);
+        }
+    }
+
+    // ---------------------------------------------------------------- clicks on placed things
+    // both events come before the pack's functions read the click
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onUse(PlayerInteractEntityEvent e) {
+        clicked(e.getPlayer(), e.getRightClicked());
+    }
+
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onPunch(PrePlayerAttackEntityEvent e) {
+        clicked(e.getPlayer(), e.getAttacked());
+    }
+
+    private void clicked(Player p, Entity box) {
+        if (!(box instanceof Interaction) || !box.getScoreboardTags().contains("jsarcana.click")) return;
+        Scoreboard sb = Bukkit.getScoreboardManager().getMainScoreboard();
+        Objective town = sb.getObjective("jsarcana.town"), may = sb.getObjective(MAY);
+        if (town == null || may == null) return;
+        List<Marker> objects = new ArrayList<>();
+        for (Entity e : box.getNearbyEntities(CLICK_REACH, CLICK_REACH, CLICK_REACH)) {
+            if (e instanceof Marker m && town.getScoreFor(m).getScore() > 0) objects.add(m);
+        }
+        may.getScoreFor(p).setScore(allowedTown(p, box.getLocation(), objects, CLICK_REACH, town));
+    }
+
+    /** the town number of the nearest of these objects within reach, if the player may build where it stands; else 0 */
+    private static int allowedTown(Player p, Location from, List<Marker> objects, double reach, Objective town) {
+        Marker nearest = null;
+        double best = reach * reach;
+        for (Marker m : objects) {
+            if (!m.getWorld().equals(from.getWorld())) continue;
+            double d = m.getLocation().distanceSquared(from);
+            if (d <= best) {
+                best = d;
+                nearest = m;
+            }
+        }
+        if (nearest == null) return 0;
+        int number = town.getScoreFor(nearest).getScore();
+        return number > 0 && playerRule(p).allows(nearest.getLocation()) ? number : 0;
     }
 
     // ---------------------------------------------------------------- the loop
@@ -89,6 +158,10 @@ public final class ArcanaTownyBridge extends JavaPlugin {
         boolean slow = tick % slowEvery == 0;
         boolean objects = town != null && tick % objectEvery == 0;
 
+        Objective mayNx = sb.getObjective(MAY_NX);
+        boolean drag = slow && town != null && mayNx != null;
+        List<Marker> nexuses = new ArrayList<>();
+
         Map<Integer, Player> byPid = new HashMap<>();
         for (Player p : Bukkit.getOnlinePlayers()) {
             if (pid != null) {
@@ -102,6 +175,7 @@ public final class ArcanaTownyBridge extends JavaPlugin {
         for (World w : Bukkit.getWorlds()) {
             for (Marker m : w.getEntitiesByClass(Marker.class)) {
                 Set<String> tags = m.getScoreboardTags();
+                if (drag && tags.contains("jsarcana.nx")) nexuses.add(m);
                 Score d = dg.getScoreFor(m);
                 if (d.isScoreSet()) {
                     // a spell carrier: one in flight every tick, a still one less often
@@ -116,6 +190,11 @@ public final class ArcanaTownyBridge extends JavaPlugin {
                     if (slow) tagFocus(m, keystoneEdge);
                 }
                 if (objects && isObject(tags)) town.getScoreFor(m).setScore(landTown(m.getLocation()));
+            }
+        }
+        if (drag) {
+            for (Player p : Bukkit.getOnlinePlayers()) {
+                mayNx.getScoreFor(p).setScore(allowedTown(p, p.getLocation(), nexuses, NEXUS_REACH, town));
             }
         }
     }

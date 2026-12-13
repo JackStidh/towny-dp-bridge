@@ -113,6 +113,8 @@ These work for any datapack.
 | --- | --- | --- | --- | --- |
 | `jsarcana.notown` | tag | every online player | every `every.players-and-still-spells` ticks | The player may not build at the block they stand on. Removed when they may. |
 | `jsarcana.edge` | tag | every online player | same | The player may build where they stand, but somewhere within `edge.player` blocks they may not. Never present together with `jsarcana.notown`. |
+| `jsarcana.may` | score | a player who clicks or punches an object (`jsarcana.click` box) | at the click | The object's town number if the player may build where it stands (so trusted residents and allies count), else `0`. Needs the objective `jsarcana.may`. |
+| `jsarcana.may.nx` | score | every online player | every `every.players-and-still-spells` ticks | The same for the nearest nexus within 16 blocks. |
 | `jsarcana.town` | score | every online player | every `every.objects` ticks | The player's own town (as a resident), as a number. `0` means no town. Needs the objective `jsarcana.town`. |
 
 Town numbers are positive integers from 1 to 2,000,000,000, derived from the town's UUID. They stay the same across
